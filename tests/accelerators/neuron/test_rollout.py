@@ -4,6 +4,7 @@
 """CPU rollout contract tests using the same scoped server stand-ins as TPU."""
 
 import asyncio
+import copy
 import importlib
 import os
 import sys
@@ -201,7 +202,7 @@ def speculative_config(**overrides):
         "calculate_log_probs": False,
         "temperature": 1.0,
         "top_k": 256,
-        "val_kwargs": {"do_sample": True, "temperature": 0.6, "top_k": 20},
+        "val_kwargs": {"do_sample": True, "temperature": 0.6, "top_k": 20, "top_p": 1.0},
         "mtp": {"enable": False, "enable_rollout": False},
     }
     return OmegaConf.merge(OmegaConf.create(config), OmegaConf.create(overrides))
@@ -277,3 +278,56 @@ def test_speculative_requests_need_token_ids_only_and_a_bounded_top_k(neuron_vll
     # Without speculative decoding the CPU sampler serves the full vocabulary and log-probabilities.
     instance._speculative_decoding = False
     instance._preprocess_sampling_params({"temperature": 1.0, "top_k": -1, "logprobs": True})
+
+
+FULL_VOCAB = {"additional_config": {"neuron_config": {"on_device_sampling_config": {"full_vocab_gumbel": True}}}}
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+def test_full_vocab_sampler_serves_log_probs_and_unfiltered_top_k(monkeypatch, neuron_vllm, speculative):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance.config = speculative_config(calculate_log_probs=True, top_k=-1, top_p=1.0, val_kwargs={"top_k": -1})
+    kwargs = copy.deepcopy(FULL_VOCAB)
+    if speculative:
+        kwargs["speculative_config"] = {"method": "dflash", "model": "/draft", "num_speculative_tokens": 15}
+    instance._preprocess_engine_kwargs(kwargs)
+    assert instance._full_vocab_sampling
+    assert kwargs["additional_config"]["neuron_config"]["on_device_sampling_config"] == {
+        "max_top_k": 256,
+        "full_vocab_gumbel": True,
+    }
+    instance._preprocess_sampling_params({"temperature": 1.0, "top_k": -1, "top_p": 1.0, "logprobs": 0})
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"top_k": 20}, {"top_p": 0.9}, {"val_kwargs": {"top_k": 20}}],
+)
+def test_full_vocab_sampler_rejects_filtered_rollout(monkeypatch, neuron_vllm, overrides):
+    monkeypatch.delenv("NEURON_RT_VISIBLE_CORES", raising=False)
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    defaults = {"top_k": -1, "top_p": 1.0, "val_kwargs": {"top_k": -1}}
+    instance.config = speculative_config(**{**defaults, **overrides})
+    with pytest.raises(ValueError, match="top_k=-1 and top_p=1"):
+        instance._preprocess_engine_kwargs(copy.deepcopy(FULL_VOCAB))
+
+
+@pytest.mark.parametrize(
+    "params,match",
+    [
+        ({"temperature": 1.0, "top_k": 50}, "top_k=-1 and top_p=1"),
+        ({"temperature": 1.0, "top_p": 0.9}, "top_k=-1 and top_p=1"),
+        ({"temperature": 0.0, "top_k": 50}, None),
+        ({"temperature": 1.0, "top_k": 0, "logprobs": 0}, None),
+    ],
+)
+def test_full_vocab_requests_must_be_unfiltered(neuron_vllm, params, match):
+    instance = object.__new__(neuron_vllm.NeuronVLLMHttpServer)
+    instance._full_vocab_sampling = True
+    instance._speculative_decoding = True
+    if match is None:
+        instance._preprocess_sampling_params(params)
+    else:
+        with pytest.raises(ValueError, match=match):
+            instance._preprocess_sampling_params(params)

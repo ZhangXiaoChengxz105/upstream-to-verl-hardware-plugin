@@ -265,7 +265,8 @@ controls the bucket size. Remove
 
 We use CPU sampling because vLLM-Neuron's current on-device sampler limits
 sampling to at most 256 candidates, even with `top_k: -1`. Speculative
-decoding is the exception; see below.
+decoding and the full-vocabulary on-device sampler are the exceptions; see
+below.
 
 For a TP8/FSDP8 actor placed on all 64 logical NeuronCores of a Trainium2
 node, set `VERL_NEURON_ACTOR_CORE_ORDER=tp8_fsdp8` in every actor worker's
@@ -307,6 +308,8 @@ differs from the default rollout in two ways:
   only. Keep `calculate_log_probs: false`; the actor computes the GRPO log
   probabilities. Requests that ask for log-probabilities fail.
 
+Both limits go away with the full-vocabulary on-device sampler below.
+
 Speculative decoding does not otherwise change the sampling distribution. At
 each draft position the rejection sampler samples a token from the target
 distribution and accepts the draft token only if the two match, so every
@@ -320,6 +323,31 @@ limits DFlash to
 `num_speculative_tokens: 15` needs a vLLM-Neuron build whose NKI argmax falls
 back to `torch.max` above 16384 elements per partition, and `top_p < 1` needs
 its top-p fix that keeps the threshold-crossing token.
+
+### Full-vocabulary on-device sampling (experimental)
+
+vLLM-Neuron builds with `full_vocab_gumbel` sample exactly from
+`softmax(logits / T)` over the whole vocabulary on device (Gumbel-max) and
+return each sampled token's log-probability. Enable it through the rollout
+engine arguments:
+
+```yaml
+actor_rollout_ref:
+  rollout:
+    top_k: -1
+    top_p: 1.0
+    engine_kwargs:
+      vllm:
+        additional_config:
+          neuron_config:
+            on_device_sampling_config:
+              full_vocab_gumbel: true
+```
+
+The rollout then samples on device instead of on the CPU, with or without
+speculative decoding, and `calculate_log_probs: true` works in both cases.
+The sampler applies no top-k or top-p filter, so the plugin rejects sampled
+requests that set one (training and sampled validation).
 
 ### Launch and inspect the run
 
